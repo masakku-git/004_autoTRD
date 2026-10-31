@@ -379,9 +379,11 @@ def approve_trade_local(signal: Signal, total_equity: float, cash: float,
     """
     held = {p["ticker"] for p in positions}
     risk_mod._open_trade_tickers = lambda: set(held)  # DB不要化（ignored_tickers判定用）
+    # market_value は銘柄別の保有額上限（max_single_ticker_pct）の判定に使われる
     account = AccountInfo(
         total_equity=total_equity, cash=cash, market_value=market_value,
-        positions=[{"ticker": tk, "qty": 1} for tk in sorted(held)],
+        positions=[{"ticker": p["ticker"], "qty": 1, "market_value": p.get("market_value", 0.0)}
+                   for p in positions],
     )
     res = risk_mod.approve_trade(signal, account, market_condition)
     return {"approved": res.approved, "quantity": res.quantity, "reason": res.reason}
@@ -667,7 +669,12 @@ def simulate_one_day(
     account_cash = portfolio.cash
     total_eq = portfolio.get_total_equity(current_prices)
     mv = portfolio.get_market_value(current_prices)
-    held_positions = [{"ticker": tk} for tk in sorted({p["ticker"] for p in portfolio.positions})]
+    # 本番の position_list_query と同じく銘柄単位に合算した評価額を持たせる（ロットは合算）
+    held_mv: dict[str, float] = {}
+    for p in portfolio.positions:
+        held_mv[p["ticker"]] = held_mv.get(p["ticker"], 0.0) + (
+            p["qty"] * current_prices.get(p["ticker"], p["entry_price"]))
+    held_positions = [{"ticker": tk, "market_value": v} for tk, v in sorted(held_mv.items())]
     for signal, strat_name in buy_signals:
         approval = approve_trade_local(
             signal, total_eq, account_cash, mv, held_positions, market_condition)
@@ -685,8 +692,11 @@ def simulate_one_day(
             est_cost = signal.price * qty if signal.price else 0
             account_cash = max(0.0, account_cash - est_cost * (1 + settings.market_order_cash_reserve_pct))
             mv += est_cost  # 本番 register_pending_buy と同じ（時価・ポジション数へ反映）
-            if signal.ticker not in {p["ticker"] for p in held_positions}:
-                held_positions.append({"ticker": signal.ticker})
+            held = next((p for p in held_positions if p["ticker"] == signal.ticker), None)
+            if held is None:
+                held_positions.append({"ticker": signal.ticker, "market_value": est_cost})
+            else:
+                held["market_value"] += est_cost
             if pos:
                 day_report["executed"].append(
                     f"BUY {qty}x {signal.ticker} @ ${fill:.2f} "

@@ -14,7 +14,8 @@ class TradeApproval:
     approved: bool
     quantity: int
     reason: str
-    reduced_from: int | None = None  # 現金制約で数量を切り下げた場合の元の数量
+    reduced_from: int | None = None  # 銘柄上限・現金制約で数量を切り下げた場合の元の数量
+    reduce_reason: str | None = None  # 切り下げの理由（"銘柄上限" / "現金制約" / 両方なら "・" 区切り）
 
 
 def _open_trade_tickers() -> set[str]:
@@ -171,6 +172,7 @@ def approve_trade(
     # Rule 5b: 1銘柄の保有額上限（既存ロットの評価額＋今回の購入額）
     # Rule 5 は今回の注文額しか見ないため、同一銘柄を複数ロットに分けると集中する。
     reduced_from = None
+    reduce_reasons: list[str] = []
     if settings.max_single_ticker_pct > 0:
         ticker_key = signal.ticker.replace("US.", "").upper()
         held_value = sum(
@@ -193,6 +195,7 @@ def approve_trade(
         if quantity > max_qty_by_ticker:
             reduced_from = quantity
             quantity = max_qty_by_ticker
+            reduce_reasons.append("銘柄上限")
 
     # Rule 6: Cannot exceed available cash
     # 成行買いは発注時に「現在値×(1+market_order_cash_reserve_pct)」で現金を拘束される
@@ -216,10 +219,12 @@ def approve_trade(
         if reduced_from is None:
             reduced_from = quantity
         quantity = max_qty
+        reduce_reasons.append("現金制約")
 
+    reduce_reason = "・".join(reduce_reasons) or None
     regime_info = f", regime_mult={regime_mult}" if regime_mult < 1.0 else ""
     if reduced_from is not None:
-        regime_info += f", 現金制約で{reduced_from}→{quantity}株に縮小"
+        regime_info += f", {reduce_reason}で{reduced_from}→{quantity}株に縮小"
     logger.info(
         f"Trade approved: {signal.ticker} qty={quantity}, "
         f"risk=${risk_amount:.2f}, est_cost=${quantity * entry_estimate:.2f}{regime_info}"
@@ -229,6 +234,7 @@ def approve_trade(
         quantity=quantity,
         reason=f"Approved: {quantity} shares, risk=${risk_amount:.2f}{regime_info}",
         reduced_from=reduced_from,
+        reduce_reason=reduce_reason,
     )
 
 

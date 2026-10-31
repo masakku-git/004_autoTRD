@@ -440,6 +440,7 @@ def run_daily():
                 "reason": signal.reason,
                 "status": order.status,
                 "reduced_from": approval.reduced_from,
+                "reduce_reason": approval.reduce_reason,
             }
             if order.status in ("SUBMITTED", "DRY_RUN"):
                 executed_orders.append(entry)
@@ -716,7 +717,10 @@ def _build_summary(
                 f"  推定コスト:${cost:.2f}"
             )
             if o.get("reduced_from"):
-                lines.append(f"    ※ 現金制約で{o['reduced_from']}株→{o['qty']}株に縮小")
+                lines.append(
+                    f"    ※ {o.get('reduce_reason') or '現金制約'}で"
+                    f"{o['reduced_from']}株→{o['qty']}株に縮小"
+                )
             lines.append(f"    理由: {o['reason'][:80]}")
         for o in sell_exec:
             lines.append(

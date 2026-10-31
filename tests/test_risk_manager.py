@@ -140,6 +140,7 @@ def test_cash_check_includes_market_order_reserve():
     assert res.quantity == 5
     assert res.quantity * 89.45 * 1.18 <= 579.12
     assert res.reduced_from is not None and res.reduced_from > res.quantity
+    assert res.reduce_reason == "現金制約"
 
 
 def test_cash_check_rejects_when_reserve_makes_one_share_unaffordable():
@@ -228,6 +229,18 @@ def test_single_ticker_limit_reduces_quantity_to_remaining_room():
     assert res.approved
     assert res.quantity == 2
     assert res.reduced_from == 6
+    assert res.reduce_reason == "銘柄上限"
+
+
+def test_reduce_reason_lists_both_ticker_limit_and_cash():
+    # 銘柄上限で 6→2 株、さらに現金 $150 では 100*1.18=118/株 → 1 株
+    acct = _held_account(600.0)
+    acct.cash = 150.0
+    res = approve_trade(_buy_signal_for("PLTR", price=100.0, stop=95.0), acct)
+    assert res.approved
+    assert res.quantity == 1
+    assert res.reduced_from == 6
+    assert res.reduce_reason == "銘柄上限・現金制約"
 
 
 def test_single_ticker_limit_counts_only_same_ticker():
