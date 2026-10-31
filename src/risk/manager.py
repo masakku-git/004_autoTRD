@@ -95,7 +95,8 @@ def approve_trade(
     2. Per-trade risk limit (2% of equity, adjusted by market regime)
     3. Max portfolio exposure (90%)
     4. Position must have stop-loss
-    5. Single position cannot exceed 40% of equity
+    5. Single order cannot exceed 20% of equity
+    5b. Single ticker (existing lots + this order) cannot exceed max_single_ticker_pct of equity
     """
     # Only validate BUY signals (SELL is always allowed for exits)
     if signal.action == "SELL":
@@ -167,11 +168,36 @@ def approve_trade(
                 reason=f"Stock price too high for position limit (${entry_estimate:.2f})",
             )
 
+    # Rule 5b: 1銘柄の保有額上限（既存ロットの評価額＋今回の購入額）
+    # Rule 5 は今回の注文額しか見ないため、同一銘柄を複数ロットに分けると集中する。
+    reduced_from = None
+    if settings.max_single_ticker_pct > 0:
+        ticker_key = signal.ticker.replace("US.", "").upper()
+        held_value = sum(
+            float(p.get("market_value") or 0)
+            for p in account.positions
+            if p["ticker"].replace("US.", "").upper() == ticker_key
+        )
+        ticker_room = account.total_equity * settings.max_single_ticker_pct - held_value
+        max_qty_by_ticker = int(ticker_room / entry_estimate) if ticker_room > 0 else 0
+        if max_qty_by_ticker <= 0:
+            return TradeApproval(
+                approved=False,
+                quantity=0,
+                reason=(
+                    f"Single ticker limit reached ({signal.ticker}: 保有${held_value:.2f}, "
+                    f"上限${account.total_equity * settings.max_single_ticker_pct:.2f}"
+                    f"[総資産の{settings.max_single_ticker_pct:.0%}])"
+                ),
+            )
+        if quantity > max_qty_by_ticker:
+            reduced_from = quantity
+            quantity = max_qty_by_ticker
+
     # Rule 6: Cannot exceed available cash
     # 成行買いは発注時に「現在値×(1+market_order_cash_reserve_pct)」で現金を拘束される
     # ため、現金の判定はその上乗せ後の単価で行う（exposure枠は実コストで判定）。
     # 上乗せを見込まないと承認後にブローカーが "Insufficient buying power" で拒否する。
-    reduced_from = None
     cash_unit = entry_estimate * (1 + settings.market_order_cash_reserve_pct)
     max_qty_by_cash = int(account.cash / cash_unit)
     max_qty_by_exposure = int((max_investment - account.market_value) / entry_estimate)
@@ -187,7 +213,8 @@ def approve_trade(
                     f"[現在値${entry_estimate:.2f}+成行拘束{settings.market_order_cash_reserve_pct:.0%}])"
                 ),
             )
-        reduced_from = quantity
+        if reduced_from is None:
+            reduced_from = quantity
         quantity = max_qty
 
     regime_info = f", regime_mult={regime_mult}" if regime_mult < 1.0 else ""
@@ -257,3 +284,9 @@ def register_pending_buy(account: AccountInfo, ticker: str, est_cost: float) -> 
         account.positions.append(
             {"ticker": ticker, "qty": 0, "avg_price": 0.0, "market_value": est_cost, "pnl": 0.0}
         )
+    else:
+        # 銘柄別の保有額上限（max_single_ticker_pct）が同一実行内の追加購入を見えるようにする
+        for p in account.positions:
+            if p["ticker"].replace("US.", "").upper() == ticker.upper():
+                p["market_value"] = float(p.get("market_value") or 0) + est_cost
+                break

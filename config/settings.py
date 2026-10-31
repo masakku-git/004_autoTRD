@@ -34,6 +34,10 @@ class Settings(BaseSettings):
     max_positions: int = 3                  # 同時保有ポジション数の上限
     risk_per_trade_pct: float = 0.01        # 1トレードあたりのリスク（資産の1%）
     max_portfolio_exposure_pct: float = 0.90  # ポートフォリオ全体のエクスポージャー上限（90%）
+    # 1銘柄の保有額（既存ロットの評価額＋今回の購入額）の上限（総資産比）。0で無効。
+    # 同一銘柄を複数ロットに分けて買うと、1回ごとの注文額上限（20%）をすり抜けて
+    # 集中するため（2026-10: PLTR 3ロットで総資産の約43%）、銘柄単位で合算して判定する。
+    max_single_ticker_pct: float = 0.25
     daily_loss_limit_pct: float = 0.03      # 日次損失上限（3%超で新規エントリー停止）
     # ピーク資産（portfolio_snapshots の最大 total_equity）からの下落率による歯止め。0で無効。
     drawdown_halt_pct: float = 0.08         # 8%超で新規エントリー停止（売却・損切りは継続）

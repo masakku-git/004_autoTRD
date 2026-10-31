@@ -22,6 +22,7 @@ def _isolated_settings(monkeypatch):
     monkeypatch.setattr(settings, "max_portfolio_exposure_pct", 0.90)
     monkeypatch.setattr(settings, "daily_loss_limit_pct", 0.03)
     monkeypatch.setattr(settings, "market_order_cash_reserve_pct", 0.18)
+    monkeypatch.setattr(settings, "max_single_ticker_pct", 0.25)
     monkeypatch.setattr(settings, "ignored_tickers", [])
     monkeypatch.setattr(risk_manager, "_open_trade_tickers", lambda: set())
 
@@ -200,6 +201,63 @@ def test_pending_buys_consume_exposure_and_position_slots():
     max_investment = 3346.52 * 0.90
     if second.approved:
         assert acct.market_value + second.quantity * 367.21 <= max_investment + 1e-6
+
+
+# ---------------------------------------------------------------------------
+# 1銘柄の保有額上限（max_single_ticker_pct）
+# ---------------------------------------------------------------------------
+def _held_account(held_value: float, ticker: str = "US.PLTR") -> AccountInfo:
+    return AccountInfo(
+        total_equity=3400.0, cash=2000.0, market_value=held_value,
+        positions=[{"ticker": ticker, "qty": 8, "avg_price": 190.0,
+                    "market_value": held_value, "pnl": 0.0}],
+    )
+
+
+def test_single_ticker_limit_rejects_when_room_is_exhausted():
+    """PLTR が総資産の約43%($1,474)を占める状態で買い増しすると却下される。"""
+    res = approve_trade(_buy_signal_for("PLTR", price=184.0, stop=175.0), _held_account(1474.4))
+    assert not res.approved
+    assert "Single ticker limit reached" in res.reason
+
+
+def test_single_ticker_limit_reduces_quantity_to_remaining_room():
+    # 上限 3400*25%=850、既存 $600 → 残り $250 → 100ドル株は 2 株まで
+    # （リスク計算上は 3400*2%/5=13 株、Rule 5 の20%($680)で 6 株）
+    res = approve_trade(_buy_signal_for("PLTR", price=100.0, stop=95.0), _held_account(600.0))
+    assert res.approved
+    assert res.quantity == 2
+    assert res.reduced_from == 6
+
+
+def test_single_ticker_limit_counts_only_same_ticker():
+    # 別銘柄(AAPL)を $1,400 保有していても PLTR の枠には影響しない
+    res = approve_trade(_buy_signal_for("PLTR", price=100.0, stop=95.0),
+                        _held_account(1400.0, ticker="US.AAPL"))
+    assert res.approved
+    assert res.reduced_from is None
+
+
+def test_single_ticker_limit_disabled_with_zero(monkeypatch):
+    monkeypatch.setattr(settings, "max_single_ticker_pct", 0.0)
+    res = approve_trade(_buy_signal_for("PLTR", price=100.0, stop=95.0), _held_account(1474.4))
+    assert res.approved
+
+
+def test_pending_buy_same_ticker_counts_toward_ticker_limit():
+    """同じ実行内で買った分も、同一銘柄の保有額に含めて判定される。"""
+    acct = _held_account(600.0)
+    register_pending_buy(acct, "PLTR", 200.0)  # 保有額 $800 → 残り $50
+    res = approve_trade(_buy_signal_for("PLTR", price=100.0, stop=95.0), acct)
+    assert not res.approved
+    assert "Single ticker limit reached" in res.reason
+
+
+def _buy_signal_for(ticker: str, price: float, stop: float) -> Signal:
+    return Signal(
+        ticker=ticker, action="BUY", confidence=0.8,
+        stop_loss=stop, take_profit=price * 1.1, reason="t", price=price,
+    )
 
 
 def test_pending_buy_same_ticker_does_not_add_position_slot():
