@@ -17,20 +17,21 @@ def place_order(signal: Signal, quantity: int, strategy_name: str = "unknown") -
 
     In DRY_RUN mode, logs the order but does not submit to broker.
     """
+    # price には売買どちらも「判定に使った価格」（signal.price）を記録する。
+    # 実際の発注は成行（_submit_to_moomoo の OrderType.MARKET）なので指値ではなく、
+    # reconcile_fills.py が約定価格との乖離（ref/diff）を出すための基準価格として使う。
+    # 以前は SELL で signal.take_profit を入れていたため、決済シグナル（take_profit=0）では
+    # 常に 0 になり、売りの乖離がログで分からなかった。
     order = Order(
         ticker=signal.ticker,
         side=signal.action,
-        order_type="LIMIT",
+        order_type="MARKET",
         quantity=quantity,
-        price=signal.stop_loss if signal.action == "SELL" else None,
+        price=signal.price or None,
         status="PENDING",
         strategy_name=strategy_name,
         created_at=utcnow(),
     )
-
-    # Determine price: use current market for simplicity
-    # In real implementation, would use limit price based on signal
-    order.price = signal.take_profit if signal.action == "SELL" else signal.price
 
     with get_session() as session:
         session.add(order)

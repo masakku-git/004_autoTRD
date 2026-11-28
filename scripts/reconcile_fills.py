@@ -347,11 +347,14 @@ def reconcile(days: int, dry_run: bool) -> dict:
             dealt_price = float(broker.get("dealt_avg_price", 0) or 0)
 
             if broker_status == "FILLED_ALL" and dealt_price > 0:
-                ref = order.price if order.price is not None else 0.0
+                ref = order.price or 0.0
+                ref_str = (
+                    f"ref=${ref:.2f}, diff={(dealt_price - ref):+.2f}/{(dealt_price / ref - 1) * 100:+.2f}%"
+                    if ref > 0 else "ref=なし"
+                )
                 logger.info(
                     f"FILLED: order id={order.id} {order.side} {order.ticker} "
-                    f"@ ${dealt_price:.2f} (ref=${ref:.2f}, "
-                    f"diff={(dealt_price - ref):+.2f}/{((dealt_price/ref-1)*100 if ref else 0):+.2f}%)"
+                    f"@ ${dealt_price:.2f} ({ref_str})"
                 )
                 if not dry_run:
                     order.filled_price = dealt_price
