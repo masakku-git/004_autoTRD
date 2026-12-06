@@ -145,3 +145,81 @@ def partial_close_trade_log_by_id(
     close_trade_log_by_id(
         trade_id, exit_order, exit_price, sold_qty=sold_qty, consume_tp1=True
     )
+
+
+# ---------------------------------------------------------------------------
+# 同一銘柄の反対売買ガード
+# ---------------------------------------------------------------------------
+# 同じ銘柄に売りと買いの注文を同時に出さない。moomoo は反対側の注文が残っている
+# 銘柄への発注を "You have a working order with an opposite side for this stock"
+# で拒否する（2026-04-30 INTC / 2026-08-06 AMGN / 2026-12-04 GILD で発生）。
+# 証券会社に弾かれる前に、システム側で発注を止める。
+#
+# 止めるのは「未約定の売りがある銘柄への買い」だけ。売り（損切り・利確・保有期間超過・
+# 戦略固有exit）は止めない。売りは毎日の実行で買いより先に出し、前日の買いは
+# 約定照合 (01:00 JST) で FILLED になるため、未約定の買いが残るのは照合漏れなどの
+# 異常時に限られる。その古い記録で損切りを止めるほうが危険なため。
+#
+# 対象とする「未約定の注文」:
+#   - 前回までの実行で出し、約定照合 (reconcile_fills) がまだ済んでいない注文
+#     （orders.status が PENDING / SUBMITTED）
+#   - 今回の実行で出した注文（発注のたびに register で記録する）
+
+PENDING_ORDER_STATUSES = ("PENDING", "SUBMITTED")
+# 成行の当日注文が数日 SUBMITTED のまま残っていても実際には生きていない。
+# 照合漏れの古い行で銘柄が永久に塞がらないよう、見る範囲を区切る。
+PENDING_ORDER_LOOKBACK_DAYS = 7
+# 今回の実行で出した注文として記録する状態（FAILED は口座に注文が無いので除外）
+_ACTIVE_ORDER_STATUSES = ("PENDING", "SUBMITTED", "DRY_RUN")
+
+
+class OpposingOrderGuard:
+    """銘柄ごとに未約定の注文の売買方向を持ち、反対方向の発注を止める。"""
+
+    def __init__(self, pending: dict[str, set[str]] | None = None):
+        self._sides: dict[str, set[str]] = {
+            t: set(s) for t, s in (pending or {}).items()
+        }
+
+    @staticmethod
+    def _opposite(side: str) -> str:
+        return "SELL" if side == "BUY" else "BUY"
+
+    def conflict(self, ticker: str, side: str) -> str | None:
+        """反対方向の未約定注文があれば理由を返す。無ければ None。"""
+        opposite = self._opposite(side)
+        if opposite in self._sides.get(ticker, set()):
+            return f"{ticker} に未約定の{opposite}注文があるため{side}を見送り"
+        return None
+
+    def register(self, ticker: str, side: str, status: str | None) -> None:
+        """発注結果を記録する。口座に注文が残る状態のものだけ数える。"""
+        if status in _ACTIVE_ORDER_STATUSES:
+            self._sides.setdefault(ticker, set()).add(side)
+
+
+def load_order_guard(
+    lookback_days: int = PENDING_ORDER_LOOKBACK_DAYS,
+) -> OpposingOrderGuard:
+    """DB 上の未約定注文（PENDING / SUBMITTED）を読み込んだガードを返す。"""
+    from datetime import timedelta
+
+    from sqlalchemy import select
+
+    since = utcnow() - timedelta(days=lookback_days)
+    pending: dict[str, set[str]] = {}
+    with get_session() as session:
+        rows = session.execute(
+            select(Order.ticker, Order.side).where(
+                Order.status.in_(PENDING_ORDER_STATUSES),
+                Order.created_at >= since,
+            )
+        ).all()
+    for ticker, side in rows:
+        pending.setdefault(ticker, set()).add(side)
+    if pending:
+        logger.info(
+            "未約定の注文: "
+            + ", ".join(f"{t}({'/'.join(sorted(s))})" for t, s in sorted(pending.items()))
+        )
+    return OpposingOrderGuard(pending)

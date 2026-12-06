@@ -10,6 +10,7 @@ import pandas as pd
 import pytest
 
 import src.main as main
+from src.broker.executor_v2 import OpposingOrderGuard
 
 
 class FakeAccount:
@@ -84,6 +85,8 @@ def patched(monkeypatch):
         ),
     )
     monkeypatch.setattr(main, "_get_open_qty", lambda t: 0)
+    # 未約定注文のDB読み込みは行わない（各テストで必要なら差し替える）
+    monkeypatch.setattr(main, "load_order_guard", lambda: OpposingOrderGuard())
     return captured
 
 
@@ -363,3 +366,78 @@ def test_no_drawdown_allows_new_entries(patched, monkeypatch):
 
     assert [o for o in patched["orders"] if o[1] == "BUY" and o[0] == "NEW"]
     assert not any("ドローダウン" in t for t, _, _ in patched["notifications"])
+
+
+# ---------------------------------------------------------------------------
+# 同一銘柄の反対売買ガード（2026-12-04 GILD: 売り発注の直後に同銘柄の買いを出し、
+# moomoo に "working order with an opposite side" で拒否された件の回帰テスト）
+# ---------------------------------------------------------------------------
+
+def test_buy_skipped_when_same_ticker_sold_in_this_run(patched, monkeypatch):
+    """同じ実行で売った銘柄には、買いシグナルが出ても発注しない。"""
+    _buy_setup(patched, monkeypatch, peak_equity=10_000.0)
+
+    class Acct(FakeAccount):
+        market_value = 0.0
+
+    account = Acct(positions=[{"ticker": "US.NEW", "qty": 3}])
+    monkeypatch.setattr(main, "get_account_info", lambda: account)
+    # SL 110 > 現在値 100 → Step 3 で売り
+    monkeypatch.setattr(
+        main, "_get_open_trades", lambda t: [_lot(1, qty=3, days_ago=5, stop_loss=110.0)]
+    )
+
+    main.run_daily()
+
+    assert patched["orders"] == [("NEW", "SELL", 3)]
+    report = next(m for t, m, _ in patched["notifications"] if "日次" in t)
+    assert "未約定のSELL注文" in report
+
+
+def test_sell_not_blocked_by_pending_buy(patched, monkeypatch):
+    """未約定の買い注文の記録が残っていても、損切りは止めずに発注する。"""
+    account = FakeAccount(positions=[{"ticker": "US.PPP", "qty": 4}])
+    monkeypatch.setattr(main, "get_account_info", lambda: account)
+    monkeypatch.setattr(main, "get_ohlcv", lambda t, **kw: _ohlcv(close=50.0))
+    monkeypatch.setattr(
+        main, "_get_open_trades", lambda t: [_lot(1, qty=4, days_ago=5, stop_loss=60.0)]
+    )
+    monkeypatch.setattr(
+        main, "load_order_guard", lambda: OpposingOrderGuard({"PPP": {"BUY"}})
+    )
+
+    main.run_daily()
+
+    assert patched["orders"] == [("PPP", "SELL", 4)]
+    assert patched["closes"] == [(1, 4)]
+
+
+def test_buy_skipped_when_pending_sell_exists(patched, monkeypatch):
+    """前回までの未約定の売り注文がある銘柄には買いを出さない。"""
+    _buy_setup(patched, monkeypatch, peak_equity=10_000.0)
+    monkeypatch.setattr(
+        main, "load_order_guard", lambda: OpposingOrderGuard({"NEW": {"SELL"}})
+    )
+
+    main.run_daily()
+
+    assert not [o for o in patched["orders"] if o[1] == "BUY"]
+
+
+def test_same_side_orders_not_blocked(patched, monkeypatch):
+    """同じ方向の注文（複数ロットの売り）はガードの対象外。"""
+    account = FakeAccount(positions=[{"ticker": "US.DDD", "qty": 10}])
+    monkeypatch.setattr(main, "get_account_info", lambda: account)
+    monkeypatch.setattr(main, "get_ohlcv", lambda t, **kw: _ohlcv(close=50.0))
+    monkeypatch.setattr(
+        main, "_get_open_trades",
+        lambda t: [_lot(1, qty=4, days_ago=5, stop_loss=60.0),
+                   _lot(2, qty=6, days_ago=2, stop_loss=60.0)],
+    )
+    monkeypatch.setattr(
+        main, "load_order_guard", lambda: OpposingOrderGuard({"DDD": {"SELL"}})
+    )
+
+    main.run_daily()
+
+    assert patched["orders"] == [("DDD", "SELL", 4), ("DDD", "SELL", 6)]

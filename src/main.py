@@ -15,6 +15,7 @@ from src.broker.executor_v2 import (
     close_trade_log,
     close_trade_log_by_id,
     create_trade_log,
+    load_order_guard,
     partial_close_trade_log_by_id,
     place_order,
 )
@@ -52,6 +53,12 @@ def run_daily():
     # --- Step 1: DB初期化 & 戦略プラグイン読み込み ---
     init_db()
     discover_strategies()
+
+    # 同一銘柄で売りと買いの注文を同時に出さないためのガード。
+    # 前回までの未約定注文を読み込み、今回の発注もその都度記録する。
+    # 止めるのは買いだけ。損切り・利確などの売りはポジション保護を優先し、必ず発注する
+    # （DB の照合漏れで残った古い買い注文の記録に、損切りを止めさせないため）。
+    order_guard = load_order_guard()
 
     # --- Step 2: 口座情報の取得（残高・ポジション） ---
     account = get_account_info()
@@ -169,6 +176,7 @@ def run_daily():
                                 price=current_price,
                             )
                             order = place_order(forced_signal, lot_qty)
+                            order_guard.register(ticker, "SELL", order.status)
                             close_trade_log_by_id(trade_id, order, current_price, sold_qty=lot_qty)
                             forced_exit_orders.append(f"FORCED-EXIT {lot_qty}x {lot_label}: {decision.reason}")
                             logger.info(f"Strategy exit: {decision.reason}")
@@ -196,6 +204,7 @@ def run_daily():
                             price=current_price,
                         )
                         order = place_order(forced_signal, half_qty)
+                        order_guard.register(ticker, "SELL", order.status)
                         partial_close_trade_log_by_id(trade_id, order, current_price, half_qty)
                         forced_exit_orders.append(
                             f"PARTIAL-EXIT {half_qty}x {lot_label}: 段階利確TP1=${tp1:.2f}"
@@ -223,6 +232,7 @@ def run_daily():
                         price=current_price,
                     )
                     order = place_order(forced_signal, lot_qty)
+                    order_guard.register(ticker, "SELL", order.status)
                     close_trade_log_by_id(trade_id, order, current_price, sold_qty=lot_qty)
                     forced_exit_orders.append(f"FORCED-EXIT {lot_qty}x {lot_label}: {exit_reason}")
                     logger.info(f"Forced exit: {exit_reason}")
@@ -397,6 +407,7 @@ def run_daily():
                 )
             if qty > 0:
                 order = place_order(signal, qty)
+                order_guard.register(signal.ticker, "SELL", order.status)
                 close_trade_log(signal.ticker, order, signal.take_profit)
                 entry = {
                     "action": "SELL",
@@ -424,9 +435,17 @@ def run_daily():
                 (signal, TradeApproval(approved=False, quantity=0, reason="日次損失上限到達のため新規エントリー停止"))
             )
             continue
+        conflict = order_guard.conflict(signal.ticker, "BUY")
+        if conflict:
+            logger.warning(f"反対売買ガード: {conflict}")
+            risk_rejected_orders.append(
+                (signal, TradeApproval(approved=False, quantity=0, reason=conflict))
+            )
+            continue
         approval = approve_trade(signal, account, market_condition)
         if approval.approved and approval.quantity > 0:
             order = place_order(signal, approval.quantity, strategy_name=_find_strategy_name_for_signal(signal, strategies))
+            order_guard.register(signal.ticker, "BUY", order.status)
             create_trade_log(signal, order, approval.quantity)
             est_cost = signal.price * approval.quantity if signal.price else 0
             entry = {

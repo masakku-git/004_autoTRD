@@ -252,3 +252,55 @@ def test_close_by_id_ignores_already_closed_lot():
         lot1 = session.get(TradeLog, lot1_id)
         assert lot1.exit_price == pytest.approx(120.0)  # 上書きされない
         assert session.query(TradeLog).filter(TradeLog.ticker == "TSLA").count() == 2
+
+
+# ---------------------------------------------------------------------------
+# 同一銘柄の反対売買ガード
+# ---------------------------------------------------------------------------
+from datetime import timedelta  # noqa: E402
+
+from src.broker.executor_v2 import OpposingOrderGuard, load_order_guard  # noqa: E402
+
+
+def _order(ticker, side, status, days_ago=0):
+    return Order(
+        ticker=ticker, side=side, order_type="MARKET", quantity=1, price=100.0,
+        status=status, strategy_name="pullback",
+        created_at=utcnow() - timedelta(days=days_ago),
+    )
+
+
+def test_guard_blocks_only_opposite_side():
+    g = OpposingOrderGuard()
+    g.register("GILD", "SELL", "SUBMITTED")
+    assert g.conflict("GILD", "BUY")
+    assert g.conflict("GILD", "SELL") is None
+    assert g.conflict("AMGN", "BUY") is None
+
+
+def test_guard_ignores_failed_orders():
+    g = OpposingOrderGuard()
+    g.register("GILD", "SELL", "FAILED")
+    assert g.conflict("GILD", "BUY") is None
+    g.register("GILD", "SELL", "DRY_RUN")
+    assert g.conflict("GILD", "BUY")
+
+
+def test_load_order_guard_reads_unfilled_orders_only():
+    with get_session() as s:
+        s.add_all([
+            _order("AAA", "SELL", "SUBMITTED"),             # 未約定 → 対象
+            _order("BBB", "BUY", "PENDING"),                # 未約定 → 対象
+            _order("CCC", "SELL", "FILLED"),                # 約定済み → 対象外
+            _order("DDD", "SELL", "FAILED"),                # 失敗 → 対象外
+            _order("EEE", "SELL", "CANCELLED"),             # 取消 → 対象外
+            _order("FFF", "SELL", "SUBMITTED", days_ago=30),  # 古い照合漏れ → 対象外
+        ])
+        s.commit()
+
+    g = load_order_guard()
+
+    assert g.conflict("AAA", "BUY")
+    assert g.conflict("BBB", "SELL")
+    for t in ("CCC", "DDD", "EEE", "FFF"):
+        assert g.conflict(t, "BUY") is None
