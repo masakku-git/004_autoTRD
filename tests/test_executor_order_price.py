@@ -50,3 +50,25 @@ def test_buy_records_judgment_price():
     order = executor.place_order(sig, 1)
     assert order.price == pytest.approx(352.78)
     assert order.order_type == "MARKET"
+
+
+@pytest.mark.parametrize("bad_price", [0.0, float("nan")])
+def test_missing_judgment_price_logs_reason_and_still_submits(monkeypatch, bad_price):
+    """判定価格が無いときは理由をログに残す。損切りを止めないよう発注は続ける。"""
+    warnings = []
+    monkeypatch.setattr(executor.logger, "warning", lambda msg, *a, **k: warnings.append(msg))
+    sig = Signal(ticker="GE", action="SELL", confidence=1.0, stop_loss=0, take_profit=0,
+                 reason="ストップロス発動", price=bad_price)
+    order = executor.place_order(sig, 1)
+    assert order.status == "SUBMITTED"
+    assert len(warnings) == 1
+    assert "判定価格なし" in warnings[0] and "GE" in warnings[0] and "ストップロス発動" in warnings[0]
+
+
+def test_normal_price_logs_no_warning(monkeypatch):
+    warnings = []
+    monkeypatch.setattr(executor.logger, "warning", lambda msg, *a, **k: warnings.append(msg))
+    sig = Signal(ticker="GE", action="SELL", confidence=1.0, stop_loss=0, take_profit=0,
+                 reason="ストップロス発動", price=309.62)
+    executor.place_order(sig, 1)
+    assert warnings == []

@@ -22,6 +22,14 @@ def place_order(signal: Signal, quantity: int, strategy_name: str = "unknown") -
     # reconcile_fills.py が約定価格との乖離（ref/diff）を出すための基準価格として使う。
     # 以前は SELL で signal.take_profit を入れていたため、決済シグナル（take_profit=0）では
     # 常に 0 になり、売りの乖離がログで分からなかった。
+    if not signal.price > 0:  # 0・負値・NaN のいずれも拾う
+        # 記録が欠けるだけで成行発注には影響しないため、発注は止めない（損切りを優先する）。
+        logger.warning(
+            f"判定価格なし: {signal.action} {quantity}x {signal.ticker} "
+            f"signal.price={signal.price} strategy={strategy_name} reason={signal.reason} "
+            "— 約定乖離(ref/diff)は計算できません"
+        )
+
     order = Order(
         ticker=signal.ticker,
         side=signal.action,
