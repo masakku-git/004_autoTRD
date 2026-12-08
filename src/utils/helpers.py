@@ -1,4 +1,4 @@
-"""ユーティリティ（JST/UTC日時取得・米国市場営業日チェック）"""
+"""ユーティリティ（JST/UTC日時取得）"""
 from datetime import date, datetime, timezone
 from zoneinfo import ZoneInfo
 
@@ -18,10 +18,3 @@ def utcnow() -> datetime:
 
 def today_jst() -> date:
     return now_jst().date()
-
-
-def is_us_market_day(d: date | None = None) -> bool:
-    """Check if given date is a US market trading day (Mon-Fri, not holiday)."""
-    d = d or today_jst()
-    # Basic weekday check (0=Mon, 6=Sun)
-    return d.weekday() < 5

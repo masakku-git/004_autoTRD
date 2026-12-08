@@ -441,3 +441,18 @@ def test_same_side_orders_not_blocked(patched, monkeypatch):
     main.run_daily()
 
     assert patched["orders"] == [("DDD", "SELL", 4), ("DDD", "SELL", 6)]
+
+
+def test_market_holiday_skips_everything_and_notifies(patched, monkeypatch):
+    """休場日は口座照会も発注もせず終了し、スキップしたことを1通だけ知らせる。"""
+    monkeypatch.setattr(main, "is_us_market_day", lambda: False)
+
+    def _must_not_run():
+        raise AssertionError("休場日に口座照会が呼ばれた")
+
+    monkeypatch.setattr(main, "get_account_info", _must_not_run)
+
+    main.run_daily()
+
+    assert patched["orders"] == []
+    assert [t for t, _, _ in patched["notifications"]] == ["米国市場は休場日"]

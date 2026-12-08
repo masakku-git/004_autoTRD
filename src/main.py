@@ -20,6 +20,7 @@ from src.broker.executor_v2 import (
     place_order,
 )
 from src.data.fetcher import get_ohlcv
+from src.data.market_calendar import is_us_market_day
 from src.data.screener import run_screening
 from src.models.base import get_session, init_db
 from src.notify.notifier import send_notification
@@ -34,7 +35,7 @@ from src.strategy.base import Signal
 from src.strategy.critic import evaluate_signal
 from src.strategy.registry import discover_strategies, get_strategy
 from src.strategy.selector import assess_market_condition, select_strategies
-from src.utils.helpers import is_us_market_day, today_jst, utcnow
+from src.utils.helpers import today_jst, utcnow
 from src.utils.logger import logger
 
 
@@ -45,9 +46,12 @@ def run_daily():
     logger.info(f"Mode: {'DRY_RUN' if settings.dry_run else 'LIVE'}")
     logger.info("=" * 60)
 
-    # Skip non-trading days
+    # 米国の休場日（土日・祝日）は何もせず終了する。
+    # このログ文言は scripts/check_daily_ran.py が「正常」の判定に使うため変えないこと。
     if not is_us_market_day():
         logger.info("Not a US market day, skipping")
+        # 日次レポートが来ない理由が分かるように知らせる（無通知だと障害と区別できない）
+        send_notification("米国市場は休場日", "本日は米国市場が休みのため、日次実行をスキップしました。")
         return
 
     # --- Step 1: DB初期化 & 戦略プラグイン読み込み ---
