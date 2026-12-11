@@ -1,0 +1,11 @@
+[Unit]
+Description=AutoTRD Build weekly report bundle and upload to Google Drive
+After=network-online.target
+Wants=network-online.target
+OnFailure=autotrader_failure_notify@%n.service
+
+[Service]
+Type=oneshot
+User=trader
+WorkingDirectory=/home/trader/autoTRD
+ExecStart=/bin/bash /home/trader/autoTRD/scripts/build_weekly_bundle.sh

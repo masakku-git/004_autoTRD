@@ -1,0 +1,9 @@
+[Unit]
+Description=Build weekly report bundle on Saturdays at 08:00 JST (Fri 23:00 UTC), after EOD snapshot
+
+[Timer]
+OnCalendar=Fri *-*-* 23:00:00 UTC
+Persistent=true
+
+[Install]
+WantedBy=timers.target
