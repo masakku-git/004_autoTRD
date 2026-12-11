@@ -1,0 +1,9 @@
+[Unit]
+Description=Upload logs to Google Drive daily at 08:00 JST (23:00 UTC), after EOD snapshot
+
+[Timer]
+OnCalendar=*-*-* 23:00:00 UTC
+Persistent=true
+
+[Install]
+WantedBy=timers.target
