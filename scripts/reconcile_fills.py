@@ -9,7 +9,7 @@ moomoo から実約定情報を取得して Order と TradeLog を実際の deal
 更新する。
 
 Usage:
-    python scripts/reconcile_fills.py              # 当日分のみ
+    python scripts/reconcile_fills.py              # 当日分（未解決の注文があれば自動で遡る）
     python scripts/reconcile_fills.py --days 30    # 過去N日分（バックフィル用）
     python scripts/reconcile_fills.py --dry-run    # DBは更新せず差分のみ表示
 """
@@ -27,6 +27,7 @@ sys.path.insert(0, str(Path(__file__).parent.parent))
 from sqlalchemy import select
 
 from config.settings import settings
+from src.broker.order_lookup import DEAD_STATUSES, dealt_qty, is_accepted, parse_remark
 from src.models.base import get_session
 from src.models.trade import Order, TradeLog
 from src.notify.notifier import send_notification
@@ -62,9 +63,13 @@ def _fetch_broker_orders(days: int) -> dict:
     def _query() -> dict:
         ctx = _open_ctx()
         try:
-            if days <= 1:
-                ret, df = ctx.order_list_query(trd_env=_trd_env(), acc_id=settings.moomoo_acc_id)
-            else:
+            ret, df = ctx.order_list_query(
+                trd_env=_trd_env(), acc_id=settings.moomoo_acc_id, refresh_cache=True
+            )
+            if ret != 0:
+                raise RuntimeError(f"moomoo query failed: {df}")
+            result = {str(row["order_id"]): row for _, row in df.iterrows()}
+            if days > 1:
                 end = utcnow().date()
                 start = end - timedelta(days=days)
                 ret, df = ctx.history_order_list_query(
@@ -73,11 +78,11 @@ def _fetch_broker_orders(days: int) -> dict:
                     trd_env=_trd_env(),
                     acc_id=settings.moomoo_acc_id,
                 )
-            if ret != 0:
-                raise RuntimeError(f"moomoo query failed: {df}")
-            if df is None or df.empty:
-                return {}
-            return {str(row["order_id"]): row for _, row in df.iterrows()}
+                if ret != 0:
+                    raise RuntimeError(f"moomoo query failed: {df}")
+                for _, row in df.iterrows():
+                    result.setdefault(str(row["order_id"]), row)
+            return result
         finally:
             ctx.close()
 
@@ -319,11 +324,246 @@ def _update_trade_log(session, order: Order, actual_price: float) -> None:
             )
 
 
+RECOVER_LOOKBACK_DAYS = 7   # 結果不明の注文を照会し直す期間
+MAX_LOOKBACK_DAYS = 30      # 未解決の SUBMITTED を自動で遡る上限
+
+
+def _unconfirmed_filter():
+    """発注時に受付を確認できず FAILED と記録した注文。"""
+    return (
+        Order.status == "FAILED",
+        Order.broker_order_id.is_(None),
+        Order.created_at >= utcnow() - timedelta(days=RECOVER_LOOKBACK_DAYS),
+    )
+
+
+def _required_days(days: int) -> int:
+    """未解決の注文が前日以前にもあれば、そこまで遡る日数を返す（手動の --days を不要にする）。"""
+    with get_session() as session:
+        created = session.execute(
+            select(Order.created_at).where(
+                Order.status == "SUBMITTED", Order.broker_order_id.isnot(None)
+            )
+        ).scalars().all()
+        created += session.execute(
+            select(Order.created_at).where(*_unconfirmed_filter())
+        ).scalars().all()
+    today = utcnow().date()
+    ages = [(today - c.date()).days for c in created]
+    oldest = max([a for a in ages if a > 0], default=0)
+    return max(days, min(oldest + 1, MAX_LOOKBACK_DAYS)) if oldest else days
+
+
+def _rebuild_buy_signal(order: Order):
+    """買いの判定を当時と同じ日足でやり直し、SL/TP を得る。再現できなければ SL のみ -5% で置く。"""
+    from src.data.fetcher import get_ohlcv
+    from src.strategy.base import Signal
+    from src.strategy.registry import discover_strategies, get_strategy
+
+    try:
+        discover_strategies()
+        df = get_ohlcv(
+            order.ticker, end=order.created_at.date() - timedelta(days=1), ensure_updated=False
+        )
+        # 相場の条件は発注時に通過済みなので、ここでは銘柄の条件だけを再現する
+        signal = get_strategy(order.strategy_name).generate_signals(
+            order.ticker, df, {"sp500_trend": "bull"}
+        )
+        if signal is not None and signal.action == "BUY":
+            return signal
+    except Exception as e:
+        logger.warning(f"{order.ticker}: 買いシグナルの再現に失敗: {type(e).__name__}: {e}")
+    price = order.price or 0.0
+    logger.warning(f"{order.ticker}: シグナルを再現できないため SL=-5% のみ設定")
+    return Signal(
+        ticker=order.ticker, action="BUY", confidence=0.0, stop_loss=round(price * 0.95, 2),
+        take_profit=0, reason="受付済み注文の復旧", price=price,
+    )
+
+
+def recover_unconfirmed(broker_orders: dict, dry_run: bool) -> list[str]:
+    """FAILED と記録したが moomoo では受け付けられていた注文を、trade_log に反映して復旧する。
+
+    注文は remark（自前の注文ID）で特定する。復旧後は SUBMITTED に戻し、続く reconcile が
+    通常の注文と同じ手順で約定価格を反映する。
+    """
+    from src.broker.executor import close_trade_log_by_id, create_trade_log
+
+    by_order_id = {}
+    for broker_id, row in broker_orders.items():
+        parsed = parse_remark(row.get("remark"))
+        if parsed and is_accepted(row):
+            by_order_id[parsed[0]] = (broker_id, parsed[1], parsed[2])
+
+    recovered = []
+    with get_session() as session:
+        orders = session.execute(select(Order).where(*_unconfirmed_filter())).scalars().all()
+        for order in orders:
+            if order.id not in by_order_id:
+                continue
+            broker_id, lot_id, tp1 = by_order_id[order.id]
+            desc = f"{order.side} {order.quantity}x {order.ticker} (order id={order.id})"
+            logger.warning(f"RECOVERED: 失敗と記録した注文が受付済みでした: {desc}")
+            recovered.append(desc)
+            if dry_run:
+                continue
+            order.broker_order_id = broker_id
+            order.status = "SUBMITTED"
+            is_buy = order.side == "BUY"
+            link = TradeLog.entry_order_id if is_buy else TradeLog.exit_order_id
+            linked = select(TradeLog).where(link == order.id)
+            # 途中で落ちて再実行されても二重に反映しない
+            if session.execute(linked).scalars().first() is None:
+                if is_buy:
+                    create_trade_log(_rebuild_buy_signal(order), order, order.quantity)
+                elif lot_id:
+                    close_trade_log_by_id(
+                        lot_id, order, order.price or 0.0,
+                        sold_qty=order.quantity, consume_tp1=tp1,
+                    )
+                else:
+                    _close_lots_before(session, order)
+                # 日付は照合日ではなく発注日にそろえる
+                for trade in session.execute(linked).scalars().all():
+                    if is_buy:
+                        trade.entry_date = order.created_at.date()
+                    else:
+                        trade.exit_date = order.created_at.date()
+            session.commit()
+    return recovered
+
+
+def _close_lots_before(session, order: Order) -> None:
+    """ロット指定の無い売り（戦略のSELLシグナル）を、発注時点で保有していたロットに古い順で反映する。
+
+    復旧が翌日以降になると、売りの後に買ったロットも OPEN になっているため、
+    この売りより前の買い注文のロットに限り、注文株数を上限に決済する。
+    """
+    from src.broker.executor import close_trade_log_by_id
+
+    lots = session.execute(
+        select(TradeLog.id, TradeLog.quantity)
+        .where(
+            TradeLog.ticker == order.ticker, TradeLog.status == "OPEN",
+            TradeLog.entry_order_id < order.id,
+        )
+        .order_by(TradeLog.entry_date, TradeLog.id)
+    ).all()
+    remaining = order.quantity
+    for lot_id, qty in lots:
+        if remaining <= 0:
+            break
+        sold = min(qty, remaining)
+        close_trade_log_by_id(lot_id, order, order.price or 0.0, sold_qty=sold)
+        remaining -= sold
+
+
+def _return_undealt(session, order: Order, dealt: int, remark=None) -> None:
+    """終了した注文のうち約定しなかった株数分だけ、trade_log への反映を取り消す。
+
+    売り: 決済済みにした株を保有中へ戻す（分割した行は元のロットへ戻す）。
+    買い: 実際には保有していない株を減らす（1株も残らない行は CANCELLED にする）。
+    """
+    is_buy = order.side == "BUY"
+    link = TradeLog.entry_order_id if is_buy else TradeLog.exit_order_id
+    query = select(TradeLog).where(link == order.id)
+    if is_buy:
+        query = query.where(TradeLog.status == "OPEN")
+    # 売りは古いロットから約定したとみなし、新しいロットから戻す
+    trades = session.execute(
+        query.order_by(TradeLog.entry_date.desc(), TradeLog.id.desc())
+    ).scalars().all()
+    undealt = order.quantity - dealt if dealt else sum(t.quantity for t in trades)
+    result = f"{dealt}/{order.quantity}株だけ約定して終了" if dealt else "約定せず終了"
+
+    for trade in trades:
+        back = min(trade.quantity, undealt)
+        if back <= 0:
+            break
+        undealt -= back
+        if is_buy:
+            if back == trade.quantity:
+                trade.status = "CANCELLED"
+            else:
+                trade.quantity -= back
+            _add_note(trade, f"買い注文(order id={order.id})が{result}")
+        else:
+            _reopen(session, order, trade, back, remark, result)
+        session.flush()
+
+
+def _add_note(trade: TradeLog, note: str) -> None:
+    trade.notes = f"{trade.notes or ''}\n{note}".strip()
+
+
+def _reopen(session, order: Order, trade: TradeLog, back: int, remark, result: str) -> None:
+    """決済済みにした行 trade のうち back 株を保有中へ戻す。"""
+    siblings = session.execute(
+        select(TradeLog).where(
+            TradeLog.entry_order_id == trade.entry_order_id, TradeLog.id != trade.id
+        )
+    ).scalars().all()
+    target = next((t for t in siblings if t.status == "OPEN"), None)
+    whole = back == trade.quantity
+
+    # 1株も約定しなかった TP1 の売りなら、TP1 を未消化に戻す。tp1_hit は残りのロットにも
+    # 立つため行だけでは区別できず、remark で判定する（remark の無い旧注文は兄弟行から推定）
+    parsed = parse_remark(remark)
+    if parsed:
+        reset_tp1 = whole and parsed[2]
+    else:
+        reset_tp1 = whole and trade.tp1_hit and not any(
+            t.status == "CLOSED" and t.tp1_hit for t in siblings
+        )
+
+    if target is not None:
+        target.quantity += back
+        if whole:
+            session.delete(trade)
+        else:
+            trade.quantity -= back
+    elif whole:
+        target = trade
+        trade.status = "OPEN"
+        trade.exit_order_id = trade.exit_date = trade.exit_price = None
+        trade.pnl = trade.pnl_pct = None
+    else:
+        trade.quantity -= back
+        target = TradeLog(
+            status="OPEN", quantity=back,
+            **{c: getattr(trade, c) for c in (
+                "ticker", "entry_order_id", "entry_date", "entry_price", "highest_price",
+                "strategy_name", "stop_loss", "take_profit", "take_profit_1", "tp1_hit",
+                "max_hold_days",
+            )},
+        )
+        session.add(target)
+    if reset_tp1:
+        target.tp1_hit = False
+    note = f"売り注文(order id={order.id})が{result}したため{back}株を保有中に戻した"
+    _add_note(target, note)
+    logger.warning(f"  → {order.ticker}: {note}")
+
+
 def reconcile(days: int, dry_run: bool) -> dict:
     """SUBMITTED な Order を moomoo の実約定情報で更新し、関連 TradeLog も補正する。"""
     broker_orders = _fetch_broker_orders(days)
+    lookback_error: list[str] = []
+    required = _required_days(days)
+    if required > days:
+        # 自動で遡る分の照会に失敗しても、取得済みの分の照合は止めない
+        try:
+            broker_orders = {**_fetch_broker_orders(required), **broker_orders}
+            days = required
+        except Exception as e:
+            logger.warning(f"過去{required}日分の注文照会に失敗、過去{days}日分だけで続行: {e}")
+            lookback_error.append(f"過去{required}日分: {e}")
     logger.info(f"moomoo から {len(broker_orders)} 件の注文情報を取得（過去{days}日分）")
 
+    recovered = recover_unconfirmed(broker_orders, dry_run)
+    undone: list[str] = []
+    settled: list[str] = []   # 一部だけ約定して終了した注文
+    partials: list[str] = []  # 一部だけ約定し、まだ確定していない注文
     counts = {"filled": 0, "cancelled": 0, "partial": 0, "pending": 0, "missing": 0}
 
     with get_session() as session:
@@ -345,6 +585,7 @@ def reconcile(days: int, dry_run: bool) -> dict:
 
             broker_status = str(broker["order_status"])
             dealt_price = float(broker.get("dealt_avg_price", 0) or 0)
+            dealt = dealt_qty(broker)
 
             if broker_status == "FILLED_ALL" and dealt_price > 0:
                 ref = order.price or 0.0
@@ -364,18 +605,35 @@ def reconcile(days: int, dry_run: bool) -> dict:
                     _update_trade_log(session, order, dealt_price)
                 counts["filled"] += 1
 
-            elif broker_status in ("CANCELLED_ALL", "CANCELLED_PART", "FAILED"):
+            elif broker_status in DEAD_STATUSES and dealt <= 0:
                 logger.warning(
                     f"CANCELLED/FAILED: order id={order.id} {order.ticker} broker_status={broker_status}"
                 )
                 if not dry_run:
                     order.status = "CANCELLED"
+                    _return_undealt(session, order, 0, broker.get("remark"))
+                undone.append(f"{order.side} {order.quantity}x {order.ticker} ({broker_status})")
                 counts["cancelled"] += 1
 
-            elif broker_status == "FILLED_PART":
+            elif broker_status in DEAD_STATUSES and dealt_price > 0:
+                desc = f"{order.side} {order.ticker} {dealt}/{order.quantity}株 ({broker_status})"
+                logger.warning(f"PARTIAL-END: order id={order.id} {desc} avg=${dealt_price:.2f}")
+                settled.append(desc)
+                if not dry_run:
+                    if dealt < order.quantity:
+                        _return_undealt(session, order, dealt, broker.get("remark"))
+                        order.quantity = dealt  # 以降の集計は実際に約定した株数で行う
+                    order.filled_price = dealt_price
+                    order.filled_at = broker_time_to_utc(broker.get("updated_time")) or utcnow()
+                    order.status = "FILLED"
+                    _update_trade_log(session, order, dealt_price)
+                counts["partial"] += 1
+
+            elif broker_status == "FILLED_PART" or broker_status in DEAD_STATUSES:
+                partials.append(f"{order.side} {order.ticker} {dealt}/{order.quantity}株")
                 logger.warning(
                     f"PARTIAL: order id={order.id} {order.ticker} "
-                    f"dealt_qty={broker.get('dealt_qty')}, avg=${dealt_price:.2f} — 要手動確認"
+                    f"dealt_qty={dealt}, avg=${dealt_price:.2f} — 未確定のため次回の照合で反映"
                 )
                 counts["partial"] += 1
 
@@ -385,6 +643,24 @@ def reconcile(days: int, dry_run: bool) -> dict:
 
         if not dry_run:
             session.commit()
+
+    if not dry_run and (recovered or undone or settled or partials or lookback_error):
+        sections = [
+            ("失敗と記録したが受付済みだった注文（記録を自動で修正済み）", recovered),
+            ("約定せずに終わった注文（記録を自動で元に戻しました）", undone),
+            ("一部だけ約定して終わった注文（約定した株数に合わせて記録を修正済み）", settled),
+            ("一部だけ約定し、まだ確定していない注文（確定後の照合で自動修正します。"
+             "売りの場合、それまで残りの株は損切り判定の対象外です）", partials),
+            ("過去の注文を照会できませんでした（取得できた分の照合は完了。次回の実行で再試行します）",
+             lookback_error),
+        ]
+        send_notification(
+            "一部約定の注文があります" if partials
+            else "注文の記録を moomoo に合わせました" if recovered or undone or settled
+            else "過去の注文の照会失敗 (reconcile_fills)",
+            "\n\n".join(f"{t}:\n" + "\n".join(v) for t, v in sections if v),
+            level="warning",
+        )
 
     logger.info(
         f"完了: filled={counts['filled']}, cancelled={counts['cancelled']}, "

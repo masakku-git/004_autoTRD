@@ -5,6 +5,7 @@ from concurrent.futures import ThreadPoolExecutor
 from concurrent.futures import TimeoutError as FuturesTimeoutError
 
 from config.settings import settings
+from src.broker.order_lookup import build_remark, find_accepted_order
 from src.models.base import get_session
 from src.models.trade import Order, TradeLog
 from src.strategy.base import Signal
@@ -12,8 +13,17 @@ from src.utils.helpers import utcnow
 from src.utils.logger import logger
 
 
-def place_order(signal: Signal, quantity: int, strategy_name: str = "unknown") -> Order:
+def place_order(
+    signal: Signal,
+    quantity: int,
+    strategy_name: str = "unknown",
+    lot_id: int | None = None,
+    tp1: bool = False,
+) -> Order:
     """Place an order based on a trading signal.
+
+    lot_id / tp1 は売るロット(trade_log.id)と段階利確かどうか。注文の remark に残し、
+    結果不明だった売りを reconcile_fills.py が後から正しいロットに反映するために使う。
 
     In DRY_RUN mode, logs the order but does not submit to broker.
     """
@@ -61,8 +71,17 @@ def place_order(signal: Signal, quantity: int, strategy_name: str = "unknown") -
         # 約定確認は scripts/reconcile_fills.py（systemd timer で米国市場クローズ後に起動）が
         # 別途行うため、ここでは SUBMITTED で確定する。daily run の発注タイミング(22:00 JST)では
         # 米国市場が開く前で寄付き約定を即時確認できないため、ポーリングは不要。
+        remark = build_remark(order_id, lot_id, tp1)
         try:
-            broker_order_id = _submit_to_moomoo(signal, quantity)
+            try:
+                broker_order_id = _submit_to_moomoo(signal, quantity, remark=remark)
+            except Exception as e:
+                # エラーでも受け付けられていることがあるため、moomoo に照会して確定させる
+                unknown = any(k in str(e).lower() for k in ("timeout", "タイムアウト", "disconnect"))
+                broker_order_id = find_accepted_order(remark, result_unknown=unknown)
+                if broker_order_id is None:
+                    raise
+                logger.warning(f"発注はエラーを返したが受付済みと確認: {signal.ticker} ({e})")
             order.broker_order_id = broker_order_id
             order.status = "SUBMITTED"
             logger.info(
@@ -80,7 +99,7 @@ def place_order(signal: Signal, quantity: int, strategy_name: str = "unknown") -
 MOOMOO_TIMEOUT = 30  # seconds
 
 
-def _submit_to_moomoo(signal: Signal, quantity: int) -> str:
+def _submit_to_moomoo(signal: Signal, quantity: int, remark: str | None = None) -> str:
     """Submit order to moomoo via OpenD API. Returns broker order ID."""
     try:
         from moomoo import (
@@ -130,6 +149,7 @@ def _submit_to_moomoo(signal: Signal, quantity: int) -> str:
                 trd_env=trd_env,
                 acc_id=settings.moomoo_acc_id,
                 jp_acc_type=sub_acc_type,
+                remark=remark,
             )
 
             if ret != 0:

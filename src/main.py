@@ -108,6 +108,19 @@ def run_daily():
     sell_signal_errors = []    # SELL判定に失敗した銘柄
     buy_signal_errors = []     # BUY判定に失敗した銘柄
     degraded_warnings = []     # 日次レポートに載せる実行時警告
+    failed_orders = []         # 失敗した注文（dict形式）
+    # 売り発注に失敗した銘柄。タイムアウトは「失敗」と記録されても証券会社側では
+    # 受け付けられている場合があるため（2026-06-26 GE）、同じ実行内では再度売らず、買いも出さない。
+    failed_sell_tickers: set[str] = set()
+
+    def record_failed_sell(ticker: str, qty: int, price: float, reason: str) -> None:
+        """売り発注の失敗を記録する。trade_log は OPEN のまま残し、翌営業日も判定を続ける。"""
+        failed_sell_tickers.add(ticker)
+        failed_orders.append({
+            "action": "SELL", "ticker": ticker, "qty": qty,
+            "price": price, "reason": reason, "status": "FAILED",
+        })
+        logger.error(f"売り発注失敗のため決済記録を見送り: {qty}x {ticker} ({reason})")
 
     # --- Step 3: 強制エグジット（戦略固有チェック / SL / 段階TP / TP / 最大保有期間）---
     # 市場環境判定・スクリーニングより先に実行する。外部データ起因の障害が起きても
@@ -179,8 +192,11 @@ def run_daily():
                                 stop_loss=0, take_profit=0, reason=decision.reason,
                                 price=current_price,
                             )
-                            order = place_order(forced_signal, lot_qty)
+                            order = place_order(forced_signal, lot_qty, lot_id=trade_id)
                             order_guard.register(ticker, "SELL", order.status)
+                            if not _order_accepted(order):
+                                record_failed_sell(ticker, lot_qty, current_price, decision.reason)
+                                continue
                             close_trade_log_by_id(trade_id, order, current_price, sold_qty=lot_qty)
                             forced_exit_orders.append(f"FORCED-EXIT {lot_qty}x {lot_label}: {decision.reason}")
                             logger.info(f"Strategy exit: {decision.reason}")
@@ -207,8 +223,11 @@ def run_daily():
                             reason=f"段階利確TP1到達 (TP1=${tp1:.2f}, 現在=${current_price:.2f})",
                             price=current_price,
                         )
-                        order = place_order(forced_signal, half_qty)
+                        order = place_order(forced_signal, half_qty, lot_id=trade_id, tp1=True)
                         order_guard.register(ticker, "SELL", order.status)
+                        if not _order_accepted(order):
+                            record_failed_sell(ticker, half_qty, current_price, forced_signal.reason)
+                            continue
                         partial_close_trade_log_by_id(trade_id, order, current_price, half_qty)
                         forced_exit_orders.append(
                             f"PARTIAL-EXIT {half_qty}x {lot_label}: 段階利確TP1=${tp1:.2f}"
@@ -235,8 +254,11 @@ def run_daily():
                         stop_loss=0, take_profit=0, reason=exit_reason,
                         price=current_price,
                     )
-                    order = place_order(forced_signal, lot_qty)
+                    order = place_order(forced_signal, lot_qty, lot_id=trade_id)
                     order_guard.register(ticker, "SELL", order.status)
+                    if not _order_accepted(order):
+                        record_failed_sell(ticker, lot_qty, current_price, exit_reason)
+                        continue
                     close_trade_log_by_id(trade_id, order, current_price, sold_qty=lot_qty)
                     forced_exit_orders.append(f"FORCED-EXIT {lot_qty}x {lot_label}: {exit_reason}")
                     logger.info(f"Forced exit: {exit_reason}")
@@ -255,6 +277,10 @@ def run_daily():
         degraded_warnings.append(
             f"強制エグジット判定エラー: {len(position_errors)}銘柄（Slack通知済み）"
         )
+
+    # 口座の再取得などが失敗して実行が止まっても伝わるよう、ここで先に通知する
+    _notify_failed_sells(failed_orders)
+    notified_failures = len(failed_orders)
 
     # 強制エグジット後にアカウント情報を再取得
     if forced_exit_orders:
@@ -388,11 +414,13 @@ def run_daily():
 
     # --- Step 8: 注文実行（リスク管理チェック後に発注） ---
     executed_orders = []   # 成功した注文（dict形式）
-    failed_orders = []     # 失敗した注文（dict形式）
     risk_rejected_orders = []
 
     # 売り注文を先に処理（資金を解放してから買いに回す）
     for signal in sell_signals:
+        if signal.ticker in failed_sell_tickers:
+            logger.warning(f"{signal.ticker}: 本日すでに売り発注に失敗しているため再発注しません")
+            continue
         approval = approve_trade(signal, account, market_condition)
         if approval.approved:
             pos = next(
@@ -412,19 +440,20 @@ def run_daily():
             if qty > 0:
                 order = place_order(signal, qty)
                 order_guard.register(signal.ticker, "SELL", order.status)
+                if not _order_accepted(order):
+                    record_failed_sell(signal.ticker, qty, signal.price, signal.reason)
+                    continue
                 close_trade_log(signal.ticker, order, signal.take_profit)
-                entry = {
+                executed_orders.append({
                     "action": "SELL",
                     "ticker": signal.ticker,
                     "qty": qty,
                     "price": signal.price,
                     "reason": signal.reason,
                     "status": order.status,
-                }
-                if order.status in ("SUBMITTED", "DRY_RUN"):
-                    executed_orders.append(entry)
-                else:
-                    failed_orders.append(entry)
+                })
+
+    _notify_failed_sells(failed_orders[notified_failures:])
 
     # 売り注文・強制エグジット後に口座を再取得（現金解放を反映）
     if sell_signals or forced_exit_orders:
@@ -440,6 +469,8 @@ def run_daily():
             )
             continue
         conflict = order_guard.conflict(signal.ticker, "BUY")
+        if signal.ticker in failed_sell_tickers:
+            conflict = f"{signal.ticker} は本日の売り発注に失敗しているためBUYを見送り"
         if conflict:
             logger.warning(f"反対売買ガード: {conflict}")
             risk_rejected_orders.append(
@@ -493,6 +524,24 @@ def run_daily():
     send_notification("日次トレーディングレポート", summary)
 
     logger.info("Daily run completed")
+
+
+def _order_accepted(order) -> bool:
+    """発注が受け付けられたか（FAILED なら口座の株は減っていない前提で扱う）。"""
+    return order.status in ("SUBMITTED", "DRY_RUN")
+
+
+def _notify_failed_sells(failed_sells: list[dict]) -> None:
+    """失敗した売り注文を通知する。無ければ何もしない。"""
+    if not failed_sells:
+        return
+    send_notification(
+        "売り発注失敗",
+        "以下の売り注文が失敗しました。保有中の記録のまま残し、次回の実行で再び判定します。\n"
+        "実際には受け付けられていた場合は、翌 01:00 の約定照合が moomoo に照会して記録を自動で直します。\n\n"
+        + "\n".join(f"{o['qty']}x {o['ticker']}: {o['reason']}" for o in failed_sells),
+        level="error",
+    )
 
 
 def _find_strategy_name_for_signal(signal: Signal, strategies: list) -> str:
@@ -760,6 +809,10 @@ def _build_summary(
         lines.append("")
         lines.append(f"【発注失敗 ({len(failed_orders)}件)】")
         for o in failed_orders:
+            if o["action"] == "SELL":
+                lines.append(f"  ✗ SELL {o['qty']}株 {o['ticker']}（保有継続・次回再判定）")
+                lines.append(f"    理由: {o['reason'][:80]}")
+                continue
             cost = o.get("est_cost", 0)
             lines.append(
                 f"  ✗ {o['action']} {o['qty']}株 {o['ticker']}"

@@ -24,7 +24,7 @@ def _db(monkeypatch):
     Base.metadata.create_all(eng, tables=[Order.__table__])
     # 本番の発注経路を通す（DRY_RUN では早期 return するため）。moomoo への送信だけ差し替える
     monkeypatch.setattr(executor.settings, "dry_run", False)
-    monkeypatch.setattr(executor, "_submit_to_moomoo", lambda signal, qty: "BROKER-1")
+    monkeypatch.setattr(executor, "_submit_to_moomoo", lambda signal, qty, **kw: "BROKER-1")
 
 
 def test_forced_exit_sell_records_judgment_price():

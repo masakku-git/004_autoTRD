@@ -456,3 +456,138 @@ def test_market_holiday_skips_everything_and_notifies(patched, monkeypatch):
 
     assert patched["orders"] == []
     assert [t for t, _, _ in patched["notifications"]] == ["米国市場は休場日"]
+
+
+# ---------------------------------------------------------------------------
+# 売り発注の失敗: 記録を閉じると、株が口座に残ったまま損切りの対象から外れる
+# ---------------------------------------------------------------------------
+
+def _fail_sells(patched, monkeypatch):
+    """SELL は FAILED、BUY は受付済みを返す place_order に差し替える。"""
+    def fake(signal, qty, **kw):
+        patched["orders"].append((signal.ticker, signal.action, qty))
+        status = "FAILED" if signal.action == "SELL" else "DRY_RUN"
+        return type("O", (), {"status": status})()
+
+    monkeypatch.setattr(main, "place_order", fake)
+
+
+@pytest.mark.parametrize("lot_kwargs, strategy_exit, sold", [
+    ({"stop_loss": 60.0}, False, 6),        # 損切り
+    ({"take_profit_1": 45.0}, False, 3),    # 段階利確（半分）
+    ({}, True, 6),                          # 戦略固有の決済
+])
+def test_failed_forced_sell_keeps_lot_open(patched, monkeypatch, lot_kwargs, strategy_exit, sold):
+    _fail_sells(patched, monkeypatch)
+    account = FakeAccount(positions=[{"ticker": "US.FFF", "qty": 6}])
+    monkeypatch.setattr(main, "get_account_info", lambda: account)
+    monkeypatch.setattr(main, "get_ohlcv", lambda t, **kw: _ohlcv(close=50.0))
+    monkeypatch.setattr(
+        main, "_get_open_trades", lambda t: [_lot(1, qty=6, days_ago=2, **lot_kwargs)]
+    )
+    if strategy_exit:
+        from src.strategy.base import ExitDecision
+        strategy = type("S", (), {
+            "name": "s",
+            "check_exit": lambda self, *a: ExitDecision(should_exit=True, reason="trail"),
+        })()
+        monkeypatch.setattr(main, "get_strategy", lambda name: strategy)
+
+    main.run_daily()
+
+    assert patched["orders"] == [("FFF", "SELL", sold)]
+    assert patched["closes"] == []
+    assert patched["partial_closes"] == []
+    assert any("売り発注失敗" in t and lv == "error" for t, _, lv in patched["notifications"])
+    report = next(m for t, m, _ in patched["notifications"] if "日次" in t)
+    assert "発注失敗 (1件)" in report
+    assert "強制決済" not in report
+
+
+def _sell_signal_setup(monkeypatch, closed):
+    from src.strategy.base import Signal
+
+    strategy = type("S", (), {
+        "name": "s",
+        "check_exit": lambda self, *a: None,
+        "generate_signals": lambda self, t, df, mc: Signal(
+            ticker=t, action="SELL", confidence=1.0, stop_loss=0, take_profit=0,
+            reason="test sell", price=50.0),
+    })()
+    monkeypatch.setattr(main, "get_strategy", lambda name: strategy)
+    monkeypatch.setattr(main, "get_ohlcv", lambda t, **kw: _ohlcv(close=50.0))
+    monkeypatch.setattr(main, "get_account_info",
+                        lambda: FakeAccount(positions=[{"ticker": "US.GGG", "qty": 6}]))
+    monkeypatch.setattr(main, "_get_open_trade_info", lambda t: _lot(1, qty=6, days_ago=1))
+    monkeypatch.setattr(main, "_get_open_qty", lambda t: 6)
+    monkeypatch.setattr(
+        main, "evaluate_signal",
+        lambda *a, **kw: type("V", (), {"approved": True, "adjusted_confidence": 1.0})())
+    monkeypatch.setattr(main, "close_trade_log", lambda *a, **kw: closed.append(a))
+
+
+def test_failed_signal_sell_keeps_trade_open(patched, monkeypatch):
+    closed = []
+    _sell_signal_setup(monkeypatch, closed)
+    _fail_sells(patched, monkeypatch)
+
+    main.run_daily()
+
+    assert patched["orders"] == [("GGG", "SELL", 6)]
+    assert closed == []
+    assert any("売り発注失敗" in t for t, _, _ in patched["notifications"])
+
+
+def test_failed_forced_sell_not_resent_by_sell_signal(patched, monkeypatch):
+    """失敗がタイムアウトで実は受付済みだった場合に備え、同じ実行内で二重に売らない。"""
+    closed = []
+    _sell_signal_setup(monkeypatch, closed)
+    _fail_sells(patched, monkeypatch)
+    monkeypatch.setattr(
+        main, "_get_open_trades", lambda t: [_lot(1, qty=6, days_ago=2, stop_loss=60.0)])
+
+    main.run_daily()
+
+    assert patched["orders"] == [("GGG", "SELL", 6)]
+    assert closed == []
+
+
+def test_no_buy_after_failed_sell_of_same_ticker(patched, monkeypatch):
+    _buy_setup(patched, monkeypatch, peak_equity=10_000.0)
+    _fail_sells(patched, monkeypatch)
+
+    class Acct(FakeAccount):
+        market_value = 0.0
+
+    monkeypatch.setattr(
+        main, "get_account_info", lambda: Acct(positions=[{"ticker": "US.NEW", "qty": 3}]))
+    monkeypatch.setattr(
+        main, "_get_open_trades", lambda t: [_lot(1, qty=3, days_ago=5, stop_loss=110.0)])
+
+    main.run_daily()
+
+    assert patched["orders"] == [("NEW", "SELL", 3)]
+
+
+def test_failed_forced_sell_is_notified_before_account_refresh(patched, monkeypatch):
+    """損切り失敗の通知は、その後の口座再取得で実行が止まっても届く。"""
+    def place(signal, qty, **kw):
+        return type("O", (), {"status": "FAILED" if signal.ticker == "AAA" else "SUBMITTED"})()
+
+    accounts = [FakeAccount(positions=[{"ticker": "US.AAA", "qty": 6}, {"ticker": "US.BBB", "qty": 6}])]
+
+    def account():
+        if not accounts:
+            raise RuntimeError("OpenD down")
+        return accounts.pop()
+
+    monkeypatch.setattr(main, "place_order", place)
+    monkeypatch.setattr(main, "get_account_info", account)
+    monkeypatch.setattr(main, "get_ohlcv", lambda t, **kw: _ohlcv(close=50.0))
+    monkeypatch.setattr(main, "_get_open_trades", lambda t: [_lot(1, qty=6, days_ago=2, stop_loss=60.0)])
+
+    with pytest.raises(RuntimeError, match="OpenD down"):
+        main.run_daily()
+
+    sent = [m for t, m, _ in patched["notifications"] if t == "売り発注失敗"]
+    assert len(sent) == 1 and "AAA" in sent[0] and "BBB" not in sent[0]
