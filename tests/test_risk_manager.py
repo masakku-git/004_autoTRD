@@ -164,16 +164,17 @@ from src.risk.manager import check_drawdown, register_pending_buy  # noqa: E402
 
 @pytest.fixture
 def dd_settings(monkeypatch):
-    monkeypatch.setattr(settings, "drawdown_halt_pct", 0.08)
-    monkeypatch.setattr(settings, "drawdown_alert_pct", 0.12)
+    monkeypatch.setattr(settings, "drawdown_halt_pct", 0.20)
+    monkeypatch.setattr(settings, "drawdown_alert_pct", 0.08)
 
 
 def test_drawdown_levels(dd_settings):
     assert check_drawdown(3300.0, 3300.0)[0] == "ok"
     assert check_drawdown(3300.0 * 1.01, 3300.0)[0] == "ok"       # ピーク超え
     assert check_drawdown(3300.0 * 0.93, 3300.0)[0] == "ok"       # -7%
-    assert check_drawdown(3300.0 * 0.91, 3300.0)[0] == "halt"     # -9%
-    assert check_drawdown(3300.0 * 0.87, 3300.0)[0] == "severe"   # -13%
+    assert check_drawdown(3300.0 * 0.91, 3300.0)[0] == "alert"    # -9%
+    assert check_drawdown(3300.0 * 0.81, 3300.0)[0] == "alert"    # -19%
+    assert check_drawdown(3300.0 * 0.79, 3300.0)[0] == "halt"     # -21%
 
 
 def test_drawdown_disabled_and_no_peak(monkeypatch):

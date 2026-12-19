@@ -88,17 +88,23 @@ def run_daily():
 
     # ピーク資産比のドローダウンによる歯止め（日次損失上限とは別軸）。売却は継続する。
     dd_status, dd = check_drawdown(account.total_equity, _get_peak_equity())
-    if dd_status != "ok":
-        level = "error" if dd_status == "severe" else "warning"
+    window = settings.drawdown_peak_window_days
+    peak_label = f"直近{window}営業日のピーク資産比" if window > 0 else "ピーク資産比"
+    if dd_status == "halt":
         msg = (
-            f"ピーク資産比 -{dd*100:.1f}% のドローダウン（停止ライン -{settings.drawdown_halt_pct*100:.0f}%）"
-            " — 新規エントリーを停止します（売却は継続）"
+            f"{peak_label} -{dd*100:.1f}% のドローダウン（停止ライン -{settings.drawdown_halt_pct*100:.0f}%）"
+            " — 新規エントリーを停止します（売却は継続）。ポジションの手動確認を推奨します。"
         )
-        if dd_status == "severe":
-            msg += f"\n⚠ 緊急ライン(-{settings.drawdown_alert_pct*100:.0f}%)超過。ポジションの手動確認を推奨します。"
         logger.warning(msg)
-        send_notification("ドローダウン — 新規エントリー停止", msg, level=level)
+        send_notification("ドローダウン — 新規エントリー停止", msg, level="error")
         block_new_entries = True
+    elif dd_status == "alert":
+        msg = (
+            f"{peak_label} -{dd*100:.1f}% のドローダウン（通知ライン -{settings.drawdown_alert_pct*100:.0f}%）"
+            f" — 新規エントリーは継続します（停止ライン -{settings.drawdown_halt_pct*100:.0f}%）"
+        )
+        logger.warning(msg)
+        send_notification("ドローダウン — 注意", msg, level="warning")
 
     buy_signals = []
     sell_signals = []
@@ -659,13 +665,17 @@ def _update_highest_price(ticker: str, today_high: float) -> None:
 
 
 def _get_peak_equity() -> float:
-    """portfolio_snapshots の最大 total_equity（ピーク資産）。無ければ 0。"""
-    from sqlalchemy import func, select
+    """直近 drawdown_peak_window_days 件の portfolio_snapshots（1営業日1件）の
+    最大 total_equity（ピーク資産）。設定が0以下なら全期間。無ければ 0。"""
+    from sqlalchemy import select
 
     from src.models.portfolio import PortfolioSnapshot
 
+    stmt = select(PortfolioSnapshot.total_equity).order_by(PortfolioSnapshot.date.desc())
+    if settings.drawdown_peak_window_days > 0:
+        stmt = stmt.limit(settings.drawdown_peak_window_days)
     with get_session() as session:
-        return float(session.execute(select(func.max(PortfolioSnapshot.total_equity))).scalar() or 0.0)
+        return float(max(session.execute(stmt).scalars().all(), default=0.0))
 
 
 def _get_previous_equity() -> float:

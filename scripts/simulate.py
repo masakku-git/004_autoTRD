@@ -662,9 +662,10 @@ def simulate_one_day(
 
     buy_signals.sort(key=lambda s: s[0].screen_score, reverse=True)
     # ピーク資産比ドローダウンによる新規エントリー停止（本番 check_drawdown と同じ判定）
-    peak = max((s["total_equity"] for s in portfolio.daily_snapshots), default=0.0)
+    window = max(settings.drawdown_peak_window_days, 0)  # 0 は全期間（[-0:] は全件）
+    peak = max((s["total_equity"] for s in portfolio.daily_snapshots[-window:]), default=0.0)
     dd_status, _dd = risk_mod.check_drawdown(portfolio.get_total_equity(current_prices), peak)
-    if dd_status != "ok":
+    if dd_status == "halt":
         buy_signals = []
     account_cash = portfolio.cash
     total_eq = portfolio.get_total_equity(current_prices)

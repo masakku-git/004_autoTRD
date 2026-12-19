@@ -39,9 +39,13 @@ class Settings(BaseSettings):
     # 集中するため（2026-10: PLTR 3ロットで総資産の約43%）、銘柄単位で合算して判定する。
     max_single_ticker_pct: float = 0.25
     daily_loss_limit_pct: float = 0.03      # 日次損失上限（3%超で新規エントリー停止）
-    # ピーク資産（portfolio_snapshots の最大 total_equity）からの下落率による歯止め。0で無効。
-    drawdown_halt_pct: float = 0.08         # 8%超で新規エントリー停止（売却・損切りは継続）
-    drawdown_alert_pct: float = 0.12        # 12%超で緊急通知（自動での強制縮小はしない）
+    # ピーク資産（portfolio_snapshots の直近 drawdown_peak_window_days 件の最大 total_equity）
+    # からの下落率による歯止め。率は0で無効。
+    drawdown_alert_pct: float = 0.08        # 8%超で通知のみ（新規エントリーは継続）
+    drawdown_halt_pct: float = 0.20         # 20%超で新規エントリー停止（売却・損切りは継続）
+    # ピークを探す期間（営業日）。全期間にすると、停止中に全額現金になったとき総資産が動かず
+    # 自動で再開できなくなるため期間を区切る。0で全期間。
+    drawdown_peak_window_days: int = 60
     # 成行買い注文が発注時に拘束する現金の上乗せ率。moomoo(JP現物口座)は成行買いで
     # 「現在値×数量」ではなく現在値より約15〜17%高い額で買付余力を見積もる。
     # 実測(2026-09-19, acctradinginfo_query MARKET, 現金$788.76): T/VZ/PFE/BAC の最大買付数から

@@ -260,19 +260,19 @@ def check_drawdown(current_equity: float, peak_equity: float) -> tuple[str, floa
     """ピーク資産比の下落率から歯止めの段階を返す。
 
     Returns:
-        ("ok" | "halt" | "severe", 下落率[0-1])
-        halt  : drawdown_halt_pct 超 → 新規エントリー停止（売却・損切りは継続）
-        severe: drawdown_alert_pct 超 → 停止に加えて緊急通知（自動の強制縮小はしない）
+        ("ok" | "alert" | "halt", 下落率[0-1])
+        alert: drawdown_alert_pct 超 → 通知のみ（新規エントリーは継続）
+        halt : drawdown_halt_pct 超 → 新規エントリー停止（売却・損切りは継続）
     ピークが取れない（<=0）場合は判定しない。入出金は区別できないため、
     大きな出金があるとドローダウンに見える点に注意。
     """
     if peak_equity <= 0 or current_equity <= 0:
         return "ok", 0.0
     dd = max(0.0, 1 - current_equity / peak_equity)
-    if settings.drawdown_alert_pct > 0 and dd > settings.drawdown_alert_pct:
-        return "severe", dd
     if settings.drawdown_halt_pct > 0 and dd > settings.drawdown_halt_pct:
         return "halt", dd
+    if settings.drawdown_alert_pct > 0 and dd > settings.drawdown_alert_pct:
+        return "alert", dd
     return "ok", dd
 
 

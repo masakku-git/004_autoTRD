@@ -351,12 +351,22 @@ def _buy_setup(patched, monkeypatch, peak_equity):
 
 
 def test_drawdown_over_halt_line_blocks_new_entries(patched, monkeypatch):
-    _buy_setup(patched, monkeypatch, peak_equity=10_000.0 / 0.90)  # 現在は -10%
+    _buy_setup(patched, monkeypatch, peak_equity=10_000.0 / 0.79)  # 現在は -21%
 
     main.run_daily()
 
     assert not [o for o in patched["orders"] if o[1] == "BUY"]
-    assert any("ドローダウン" in t for t, _, _ in patched["notifications"])
+    assert any("ドローダウン — 新規エントリー停止" in t for t, _, _ in patched["notifications"])
+
+
+def test_drawdown_over_alert_line_notifies_but_allows_new_entries(patched, monkeypatch):
+    _buy_setup(patched, monkeypatch, peak_equity=10_000.0 / 0.90)  # 現在は -10%
+
+    main.run_daily()
+
+    assert [o for o in patched["orders"] if o[1] == "BUY" and o[0] == "NEW"]
+    assert any("ドローダウン — 注意" in t for t, _, _ in patched["notifications"])
+    assert not any("新規エントリー停止" in t for t, _, _ in patched["notifications"])
 
 
 def test_no_drawdown_allows_new_entries(patched, monkeypatch):
